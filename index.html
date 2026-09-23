@@ -84,6 +84,11 @@
     </div>
 
     <form id="appForm" class="p-6 md:p-12 relative min-h-[520px]">
+      <div id="draftRecovery" class="hidden mb-6 rounded-xl border border-brand-beige bg-brand-light p-4">
+        <label for="draftSelect" class="block text-sm font-medium mb-2">這台裝置有之前填寫的內容，可選擇恢復：</label>
+        <select id="draftSelect" class="w-full rounded-lg border border-brand-beige bg-white p-2 text-sm"></select>
+        <button type="button" id="restoreDraftBtn" class="mt-3 rounded-lg bg-brand-charcoal px-4 py-2 text-sm text-white">恢復填寫內容</button>
+      </div>
       <input type="hidden" id="respondentRole" name="respondentRole">
 
       <div id="step-1" class="step-transition step-active">
@@ -297,7 +302,11 @@
         <button type="button" id="submitBtn" class="px-8 py-2.5 bg-brand-gold hover:bg-brand-goldHover text-white rounded-xl text-sm font-medium transition-all shadow-md hidden">送出問卷</button>
       </div>
 
-      <div id="finalMessage" class="hidden mt-6 p-4 rounded-xl bg-green-50 text-green-700 border border-green-200 text-center text-sm font-medium"></div>
+      <div id="finalMessage" role="status" aria-live="polite" class="hidden mt-6 p-4 rounded-xl bg-green-50 text-green-700 border border-green-200 text-center text-sm font-medium"></div>
+      <div class="mt-4 text-center">
+        <button type="button" id="downloadBackupBtn" class="text-sm text-brand-charcoal underline underline-offset-4 hover:text-brand-gold">下載目前填寫內容</button>
+        <p id="draftStatus" role="status" aria-live="polite" class="mt-2 text-xs text-brand-charcoal/60">填寫時會在此瀏覽器暫存草稿，完成收件及備份後清除。也可下載文字備份。</p>
+      </div>
     </form>
   </div>
 </main>
@@ -367,6 +376,7 @@
     currentIndex = 0;
     updateRoleDisplay();
     updateUI();
+    persistStoryDraft();
   }
 
   function updateRoleDisplay() {
@@ -479,33 +489,197 @@
     }
   });
 
+  const storyForm = document.getElementById('appForm');
+  let isSubmitting = false;
+  let hasSubmitted = false;
+  let receivedReceiptId = '';
+  let isReceiptBackedUp = false;
+  const DRAFT_PREFIX = 'sunnyWeddingStoryForm.v1.draft.';
+  // 每次開啟頁面建立獨立草稿，避免不同分頁互相蓋掉回答。
+  function newStoryDraftKey() {
+    return DRAFT_PREFIX + (window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  }
+  let currentDraftKey = newStoryDraftKey();
+  let restoredDraftSource = null;
+
+  function persistStoryDraft() {
+    if (hasSubmitted && isReceiptBackedUp) return;
+    const entries = Array.from(new FormData(storyForm).entries());
+    if (!entries.some(([name, value]) => name !== 'respondentRole' && String(value).trim())) return;
+    try {
+      localStorage.setItem(currentDraftKey, JSON.stringify({ version: 1, savedAt: Date.now(),
+        role, entries, receiptId: receivedReceiptId }));
+      document.getElementById('draftStatus').textContent = hasSubmitted
+        ? '已確認收件；此瀏覽器的文字備份仍保留，可另外下載。'
+        : '草稿已暫存在此瀏覽器；請勿清除瀏覽資料。也可下載文字備份。';
+    } catch (error) {
+      document.getElementById('draftStatus').textContent = '此瀏覽器無法暫存草稿，請使用「下載目前填寫內容」保留備份。';
+    }
+  }
+
+  function clearConfirmedStoryDraft() {
+    try {
+      localStorage.removeItem(currentDraftKey);
+      // 僅清除本次恢復且未被修改的來源草稿，其他分頁的草稿保留。
+      if (restoredDraftSource && localStorage.getItem(restoredDraftSource.key) === restoredDraftSource.raw) {
+        localStorage.removeItem(restoredDraftSource.key);
+      }
+      document.getElementById('draftStatus').textContent = '收件與備份均已確認，本次暫存草稿已清除；仍可下載填寫內容。';
+    } catch (error) {
+      document.getElementById('draftStatus').textContent = '收件與備份均已確認；此瀏覽器可能仍保留草稿。';
+    }
+  }
+
+  function initializeStoryDrafts() {
+    const drafts = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(DRAFT_PREFIX)) continue;
+        try {
+          const raw = localStorage.getItem(key);
+          const draft = JSON.parse(raw);
+          if (draft?.version === 1 && Array.isArray(draft.entries) &&
+              draft.entries.every(entry => Array.isArray(entry) && entry.length === 2 && entry.every(value => typeof value === 'string'))) {
+            drafts.push({ key, raw, draft });
+          }
+        } catch (error) { /* 無法辨識的舊草稿保留，不自動刪除。 */ }
+      }
+    } catch (error) {
+      document.getElementById('draftStatus').textContent = '此瀏覽器無法讀取暫存草稿，請下載文字備份。';
+    }
+    drafts.sort((a, b) => b.draft.savedAt - a.draft.savedAt);
+    if (!drafts.length) return;
+    const chooser = document.getElementById('draftSelect');
+    for (let i = 0; i < drafts.length; i++) {
+      const option = document.createElement('option');
+      const draft = drafts[i].draft;
+      option.value = String(i);
+      option.textContent = `${draft.role === 'groom' ? '新郎' : draft.role === 'bride' ? '新娘' : '未選擇身分'}｜${new Date(draft.savedAt).toLocaleString('zh-TW')}${draft.receiptId ? '（已收件備份）' : ''}`;
+      chooser.appendChild(option);
+    }
+    document.getElementById('draftRecovery').classList.remove('hidden');
+    document.getElementById('restoreDraftBtn').addEventListener('click', () => {
+      // 若已開始填新的內容，先保存，再恢復選取的草稿。
+      persistStoryDraft();
+      const selected = drafts[Number(chooser.value)];
+      if (!selected) return;
+      const draft = selected.draft;
+      currentDraftKey = newStoryDraftKey();
+      for (const field of storyForm.querySelectorAll('input[name], textarea[name], select[name]')) {
+        const values = draft.entries.filter(entry => entry[0] === field.name).map(entry => entry[1]);
+        if (field.type === 'checkbox' || field.type === 'radio') field.checked = values.includes(field.value);
+        else field.value = values[0] || '';
+      }
+      role = ['groom', 'bride'].includes(draft.role) ? draft.role : '';
+      receivedReceiptId = typeof draft.receiptId === 'string' ? draft.receiptId : '';
+      hasSubmitted = !!receivedReceiptId;
+      restoredDraftSource = selected;
+      rebuildActiveSteps();
+      currentIndex = hasSubmitted ? activeSteps.length - 1 : 0;
+      updateRoleDisplay();
+      updateUI();
+      if (hasSubmitted) {
+        dom.submitBtn.disabled = true;
+        dom.prevBtn.disabled = true;
+        dom.msg.className = 'mt-6 p-4 rounded-xl bg-green-50 text-green-700 border border-green-200 text-center text-sm font-medium';
+        dom.msg.textContent = '已恢復先前確認收件的回答，無需重新送出。收件編號：' + receivedReceiptId;
+      }
+      document.getElementById('draftRecovery').classList.add('hidden');
+      persistStoryDraft();
+    });
+  }
+
+  storyForm.addEventListener('input', persistStoryDraft);
+  storyForm.addEventListener('change', persistStoryDraft);
+  window.addEventListener('pagehide', persistStoryDraft);
+  initializeStoryDrafts();
+
+  // 避免按 Enter 時重新載入表單，清掉尚未送出的內容。
+  storyForm.addEventListener('submit', (event) => event.preventDefault());
+
+  document.getElementById('downloadBackupBtn').addEventListener('click', () => {
+    const data = new FormData(storyForm);
+    const lines = ['Sunny Yeh｜婚禮故事填寫備份', `填寫身分：${getRoleLabel()}`,
+      `備份時間：${new Date().toLocaleString('zh-TW')}`,
+      receivedReceiptId ? `收件編號：${receivedReceiptId}` : '收件狀態：尚未取得確認，這份檔案可交給 Sunny 核對。', ''];
+    for (const [key, value] of data) {
+      if (key === 'respondentRole' || !String(value).trim()) continue;
+      const field = document.getElementById(key);
+      const label = field?.previousElementSibling?.tagName === 'LABEL'
+        ? field.previousElementSibling.textContent.trim() : key;
+      lines.push(`${label}：`, String(value), '');
+    }
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `婚禮故事填寫備份_${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  });
+
   dom.submitBtn.addEventListener('click', async () => {
+    if (isSubmitting || hasSubmitted) return;
+    const nameField = document.getElementById(role === 'groom' ? 'groomName' : 'brideName');
+    if (!['groom', 'bride'].includes(role) || !nameField?.value.trim()) {
+      dom.msg.className = 'mt-6 p-4 rounded-xl bg-red-50 text-red-700 border border-red-200 text-center text-sm font-medium';
+      dom.msg.textContent = '請回上一頁確認填寫身分，並填寫自己的姓名後再送出。';
+      return;
+    }
+    isSubmitting = true;
+    persistStoryDraft();
     dom.submitBtn.disabled = true;
-    dom.submitBtn.innerText = '送出中...';
+    dom.prevBtn.disabled = true;
+    dom.submitBtn.innerText = '正在確認收件...';
     dom.msg.classList.add('hidden');
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 45000);
 
     try {
-      const formData = new FormData(document.getElementById('appForm'));
+      const formData = new FormData(storyForm);
       formData.set('respondentRoleLabel', getRoleLabel());
       formData.set('submittedAtClient', new Date().toISOString());
 
-      await fetch(GOOGLE_SCRIPT_URL, {
+      const response = await fetch(GOOGLE_SCRIPT_URL, {
         method: 'POST',
-        mode: 'no-cors',
-        body: new URLSearchParams(formData)
+        mode: 'cors',
+        credentials: 'omit',
+        body: new URLSearchParams(formData),
+        signal: controller.signal
       });
+      if (!response.ok) throw new Error('UNCONFIRMED_RESPONSE');
+      const result = await response.json();
+      if (result.ok !== true || result.savedToSheet !== true || typeof result.receiptId !== 'string' || !result.receiptId) {
+        const error = new Error('UNCONFIRMED_SAVE');
+        error.backupSent = result.backupSent === true;
+        throw error;
+      }
 
+      hasSubmitted = true;
+      receivedReceiptId = result.receiptId;
+      isReceiptBackedUp = result.backupSent === true;
+      if (isReceiptBackedUp) clearConfirmedStoryDraft();
+      else persistStoryDraft();
       dom.submitBtn.classList.add('hidden');
       dom.prevBtn.classList.add('hidden');
       dom.msg.className = 'mt-6 p-4 rounded-xl bg-green-50 text-green-700 border border-green-200 text-center text-sm font-medium';
-      dom.msg.innerHTML = '<strong>問卷已送出。</strong><br>謝謝你的填寫，內容已送往 Sunny 的後台試算表。';
+      dom.msg.textContent = '問卷已成功儲存，謝謝你的填寫！Sunny 已收到你的故事。收件編號：' + receivedReceiptId;
       dom.msg.classList.remove('hidden');
     } catch (error) {
-      dom.submitBtn.disabled = false;
       dom.submitBtn.innerText = '重新送出';
       dom.msg.className = 'mt-6 p-4 rounded-xl bg-red-50 text-red-700 border border-red-200 text-center text-sm font-medium';
-      dom.msg.innerHTML = '<strong>送出時發生問題。</strong><br>請確認網路連線，或檢查 Google Apps Script 是否已部署為「任何人可存取」。';
+      dom.msg.textContent = error.backupSent
+        ? '回答已寄給 Sunny 備存，但尚未確認存入表單。請下載目前填寫內容，並聯繫 Sunny 核對。'
+        : '目前無法確認收件。你的填寫內容仍在此頁，請先下載備份，並聯繫 Sunny 確認是否收到，再決定是否重新送出。';
       dom.msg.classList.remove('hidden');
+    } finally {
+      clearTimeout(timeout);
+      isSubmitting = false;
+      dom.submitBtn.disabled = hasSubmitted;
+      dom.prevBtn.disabled = hasSubmitted;
     }
   });
 
